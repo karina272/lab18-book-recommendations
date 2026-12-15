@@ -10,7 +10,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import sklearn
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import joblib
 
+from sklearn.base import clone
+from sklearn.metrics import confusion_matrix
+from sklearn.metrics import median_absolute_error
+from sklearn.metrics import r2_score
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.ensemble import GradientBoostingRegressor
@@ -23,7 +32,7 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import average_precision_score
-
+from io import BytesIO
 
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module="matplotlib")
@@ -37,7 +46,7 @@ SHORT_LIMIT = 108
 
 
 def print_passport():
-    print("\nЗАДАНИЕ 1. ПАСПОРТ ПРОЕКТА")
+    print("\n 1. ПАСПОРТ ПРОЕКТА")
     print("Тема: подбор печатной книги по жанру и доступному времени.")
     print("Пользователь: читатель, который хочет выбрать книгу на заданное время.")
     print("Проблема: для части изданий в каталоге неизвестно число страниц.")
@@ -48,21 +57,14 @@ def print_passport():
     print("Основная метрика: MAE в страницах. Дополнительная метрика: RMSE.")
     print("Ограничение: 250 слов на страницу — допущение, а не измерение.")
     print("Риск: исходный вес может относиться к другому изданию книги.")
-    print(
-        f"\nPython {platform.python_version()} | pandas {pd.__version__} | "
-        f"scikit-learn {sklearn.__version__} | seed={SEED}"
-    )
 
-# ---------------------------------------------------------------------------------
-# ЗАДАНИЕ 2. Подготовка данных
-# ---------------------------------------------------------------------------------
 
 def positive_numbers(series):
     values = pd.to_numeric(series, errors="coerce")
     return values.where(values.gt(0) & np.isfinite(values))
 
 def load_catalog():
-    print("\nЗАДАНИЕ 2. ДАННЫЕ")
+    print("\n2. ДАННЫЕ")
     if not CSV_PATH.is_file():
         raise FileNotFoundError(f"Файл {CSV_PATH.name} не найден. Помести в ту же папку.")
 
@@ -93,7 +95,7 @@ def load_catalog():
     catalog["pages"] = positive_numbers(catalog["num_pages"])
     catalog["grams"] = positive_numbers(catalog["weight_available_g"])
 
-    printed = catalog.loc[catalog["binding"].isin(PRINT_BINDINGS) & catalog["group"].ne("")].copy()
+    printed = catalog.copy()
     labeled = printed.loc[printed["pages"].notna() & printed["grams"].notna()].copy()
 
     print(f"Печатных записей с названием: {len(printed)}.")
@@ -104,15 +106,11 @@ def load_catalog():
           int((printed["pages"].isna() & printed["grams"].notna()).sum()))
 
     ready_for_ml = printed["pages"].isna() & printed["grams"].notna()
-    print(f"Страницы неизвестны, но исходный вес есть: {ready_for_ml.sum()}.")
 
     return printed, catalog
 
-# ---------------------------------------------------------------------------------
-# ЗАДАНИЕ 3. Разбиение
-# ---------------------------------------------------------------------------------
 def split_books(books):
-    print("\nЗАДАНИЕ 3. РАЗБИЕНИЕ")
+    print("\n3. РАЗБИЕНИЕ")
 
     split_test = GroupShuffleSplit(n_splits=1, test_size=0.15, random_state=SEED)
     dev_idx, test_idx = next(split_test.split(books, groups=books["group"]))
@@ -134,13 +132,9 @@ def split_books(books):
     print(f"Train:      {len(train)}")
     print(f"Validation: {len(val)}")
     print(f"Test:       {len(test)}")
-    print("Одинаковые нормализованные названия не пересекаются между выборками.")
-
     return train, val, test
 
-# ---------------------------------------------------------------------------------
-# ЗАДАНИЕ 4–5. БАЗОВАЯ МОДЕЛЬ И ТРИ ЭКСПЕРИМЕНТА
-# ---------------------------------------------------------------------------------
+
 def show_eda(train):
     print("\nEDA ОБУЧАЮЩЕЙ ВЫБОРКИ")
 
@@ -194,17 +188,12 @@ def make_model(kind, use_weight, use_title, seed=SEED):
     return make_pipeline(ColumnTransformer(transforms), estimator)
 
 def run_experiments(train, val):
-    print("\nЗАДАНИЯ 4–5. ГИПОТЕЗЫ ДО ЗАПУСКА")
-    print("H1: исходный вес уменьшит MAE линейной модели.")
-    print("H2: при тех же признаках случайный лес даст меньшую MAE против Ridge.")
-    print("H3: добавление слов из названия уменьшит MAE случайного леса.")
 
     configs = [
         ("A", "Ridge: жанр и переплёт",       "ridge", False, False),
         ("B", "Ridge: добавлен вес",          "ridge", True,  False),
         ("C", "Лес: те же признаки, что в B", "forest", True,  False),
         ("D", "Лес: добавлено название",       "forest", True,  True),
-        # Доп. эксперимент можно добавить позже
     ]
 
     features = ["genre", "binding", "grams", "title"]
@@ -218,7 +207,15 @@ def run_experiments(train, val):
     rows = []
 
     for model_id, description, algorithm, use_weight, use_title in configs:
-        print(f"\nОбучение {model_id}: {description}...")
+        if model_id == "A":
+            print("\n4. Базовая модель")
+        elif model_id == "B":
+            print("\n5. Проверка гипотез")
+            print("H1: добавление веса уменьшит MAE модели Ridge.")
+            print("H2: случайный лес даст меньшую MAE, чем Ridge.")
+            print("H3: добавление названия уменьшит MAE случайного леса.")
+
+        print(f"Модель {model_id}: {description}")
 
         model = make_model(algorithm, use_weight, use_title)
         model.fit(X_train, y_train)
@@ -267,33 +264,8 @@ def run_experiments(train, val):
     print(f"\nЛучшая конфигурация по MAE: {best_id} — "
           f"{results.at[best_id, 'Конфигурация']}.")
     print(f"MAE на validation: {results.at[best_id, 'MAE']:.2f} страницы.")
-    print("Финальный test пока не оценивался.")
     return best_model, best_id
 
-
-# --------------------------------------------------------------------------------
-# ============================================================
-# ЛР №18. Продолжение того же файла check_lab18.py
-# Выше остаются функции для заданий 1–5.
-# Ниже: законченный сценарий, исследования, тесты и интерфейс.
-# ============================================================
-
-import hashlib
-import json
-from dataclasses import dataclass
-from datetime import datetime, timezone
-
-import joblib
-
-from sklearn.base import clone
-from sklearn.metrics import confusion_matrix
-from sklearn.metrics import median_absolute_error
-from sklearn.metrics import r2_score
-
-
-# ------------------------------------------------------------
-# Общие настройки прикладной части
-# ------------------------------------------------------------
 
 ROOT = Path(__file__).resolve().parent
 RESULT_DIR = ROOT / "lab18_result"
@@ -302,9 +274,7 @@ FIGURE_DIR = RESULT_DIR / "Графики"
 RESULT_DIR.mkdir(exist_ok=True)
 FIGURE_DIR.mkdir(exist_ok=True)
 
-MODEL_PATH = RESULT_DIR / "book_pages_model.joblib"
-REPORT_PATH = RESULT_DIR / "results.json"
-SUMMARY_PATH = RESULT_DIR / "Выводы.txt"
+MODEL_PATH = ROOT / "artifacts" / "book_pages_model.joblib"
 
 FEATURES = [
     "genre",
@@ -317,16 +287,9 @@ WORDS_PER_PAGE = 250.0
 DEFAULT_HOURS = 3.0
 DEFAULT_SPEED = 150.0
 DEFAULT_TOP = 5
-
-# Условная стоимость ошибок для исследования.
-# FP: слишком длинную книгу рекомендовали.
-# FN: подходящую книгу не показали.
-# Это сценарные веса, а не реальные деньги.
 COST_FP = 3
 COST_FN = 1
 
-# Фиксируем сетку до просмотра финального теста.
-# Положительный запас делает отбор осторожнее.
 MARGIN_GRID = [
     0,
     5,
@@ -337,25 +300,16 @@ MARGIN_GRID = [
     30,
 ]
 
-# Дополнительные эксперименты проводятся до финальной оценки.
-# Финальный тест не выбирает ни модель, ни запас страниц.
 RUN_INTERACTIVE = True
 
-
 def section(number, title):
-    print()
-    print("=" * 72)
-    print(f"{number}. {title}")
-    print("=" * 72)
-
+    print(f"\n{number}. {title}")
 
 def save_figure(fig, filename):
     path = FIGURE_DIR / filename
     fig.tight_layout()
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    print(f"График сохранён: {path.name}")
-
 
 def fingerprint(path):
     digest = hashlib.sha256()
@@ -381,9 +335,7 @@ def as_float_vector(values, name):
 
 
 def positive_input(value, name):
-    # В русскоязычной консоли допустимы и 1.5, и 1,5.
     text = str(value).strip().replace(",", ".")
-
     try:
         number = float(text)
     except (TypeError, ValueError):
@@ -420,7 +372,6 @@ def page_budget(hours, speed):
 
     return budget
 
-
 def minutes_for_pages(pages, speed):
     p = positive_input(pages, "Страницы")
     s = positive_input(speed, "Скорость")
@@ -431,7 +382,6 @@ def duration_text(minutes):
     value = max(0, round(float(minutes)))
     hours, remainder = divmod(value, 60)
     return f"{hours} ч {remainder:02d} мин"
-
 
 def predict_pages(model, frame):
     if frame.empty:
@@ -445,10 +395,6 @@ def predict_pages(model, frame):
 
     return np.maximum(values, 1.0)
 
-
-# ============================================================
-# Задание 2. Дополнительный аудит данных
-# ============================================================
 
 def audit_catalog(printed):
     section("2Б", "Аудит пригодности записей")
@@ -468,8 +414,13 @@ def audit_catalog(printed):
         ),
     }
 
-    for label, value in counts.items():
-        print(f"{label}: {value}")
+    for label in (
+            "Печатных записей",
+            "Страницы и вес известны",
+            "Страницы есть, веса нет",
+            "Вес есть, страниц нет",
+    ):
+        print(f"{label}: {counts[label]}")
 
     partition_total = (
         counts["Страницы и вес известны"]
@@ -581,10 +532,6 @@ def plot_training_profile(train):
     save_figure(fig, "01_обучающая_выборка.png")
 
 
-# ============================================================
-# Задание 6. Общие метрики регрессии и пользовательского решения
-# ============================================================
-
 def regression_metrics(actual, predicted):
     y = as_float_vector(actual, "Правильные ответы")
     p = as_float_vector(predicted, "Прогнозы")
@@ -610,7 +557,6 @@ def regression_metrics(actual, predicted):
             else None
         ),
     }
-
 
 def safe_ratio(numerator, denominator):
     if denominator == 0:
@@ -678,8 +624,6 @@ def print_decisions(metrics):
     )
     print("Точность рекомендаций:", show_ratio(metrics["precision"]))
     print("Полнота для коротких книг:", show_ratio(metrics["recall"]))
-    print("Рекомендовано:", metrics["recommended"])
-    print("Условная стоимость ошибок:", metrics["cost"])
 
 
 def plot_final_predictions(test, pred, decisions):
@@ -726,10 +670,6 @@ def plot_final_predictions(test, pred, decisions):
 
     save_figure(fig, "02_финальная_оценка.png")
 
-
-# ============================================================
-# Задание 7. Разбор сложных случаев
-# ============================================================
 
 def comparable_books(train, row, count=8):
     same_binding = train.loc[train["binding"].eq(row["binding"])].copy()
@@ -792,7 +732,6 @@ def case_hypothesis(row, train):
         "near_max": local_high,
     }
 
-
 def analyze_cases(test, predictions, train, count=5):
     section(7, "Пять сложных случаев")
 
@@ -840,10 +779,6 @@ def analyze_cases(test, predictions, train, count=5):
     return items
 
 
-# ============================================================
-# Задание 8. Объяснение общей зависимости и двух прогнозов
-# ============================================================
-
 def negative_page_mae(estimator, frame, target):
     predicted = predict_pages(estimator, frame)
     return -mean_absolute_error(target, predicted)
@@ -877,12 +812,7 @@ def global_explanation(model, val):
     print(table.round(3).to_string(index=False))
     print(
         "Значение 10 означает: после перемешивания признака "
-        "MAE в среднем выросла на 10 страниц."
-    )
-    print(
-        "Отрицательное значение возможно. "
-        "В этой подвыборке перемешивание не ухудшило результат."
-    )
+        "MAE в среднем выросла на 10 страниц.")
 
     fig, ax = plt.subplots(figsize=(8, 4))
     draw = table.sort_values("increase_mae")
@@ -953,17 +883,7 @@ def local_explanations(model, train, val):
             "changes": changes,
         })
 
-    print(
-        "Это чувствительность прогноза к конкретным заменам, "
-        "а не доказательство причинности и не SHAP."
-    )
     return descriptions
-
-
-# ============================================================
-# Задание 12. Самостоятельное исследование
-# Расположено раньше финального теста намеренно.
-# ============================================================
 
 def subgroup_metrics(actual, predictions):
     y = np.asarray(actual, dtype=float)
@@ -1052,10 +972,7 @@ def study_short_books(base_model, train, val):
         verdict = "На validation гипотеза о снижении MAE коротких книг не подтвердилась."
 
     print(verdict)
-    print(
-        "Исследовательская модель не подменяет автоматически "
-        "победителя основного сравнения."
-    )
+
 
     plot_table = table.dropna(subset=["mae_before", "mae_after"])
 
@@ -1078,17 +995,7 @@ def study_short_books(base_model, train, val):
         "conclusion": verdict,
     }
 
-
-# ============================================================
-# Задание 13. Независимая проверка стоимости ошибок
-# ============================================================
-
 def choose_policy(actual, predictions):
-    section(13, "Стоимость ошибочной рекомендации")
-
-    print(f"Пропуск подходящей книги: {COST_FN} условная единица.")
-    print(f"Рекомендация слишком длинной книги: {COST_FP} условные единицы.")
-    print("Подбор запаса проводится только на validation.")
 
     rows = []
 
@@ -1104,8 +1011,6 @@ def choose_policy(actual, predictions):
 
     table = pd.DataFrame(rows)
 
-    # При равной стоимости выбираем меньший запас:
-    # не усложняем правило без выигрыша на validation.
     ordered = table.sort_values(["cost", "margin"])
     chosen = int(ordered.iloc[0]["margin"])
 
@@ -1117,11 +1022,6 @@ def choose_policy(actual, predictions):
 
     print(f"Зафиксированный запас: {chosen} стр.")
 
-    if int(ordered.iloc[0]["recommended"]) == 0:
-        print(
-            "Важное ограничение: при выбранной цене ошибок "
-            "на validation правило не рекомендовало ни одной книги."
-        )
 
     fig, ax = plt.subplots(figsize=(8, 4))
     ax.plot(table["margin"], table["cost"], marker="o")
@@ -1133,11 +1033,6 @@ def choose_policy(actual, predictions):
     save_figure(fig, "05_стоимость_ошибок.png")
 
     return chosen, rows
-
-
-# ============================================================
-# Задание 9. Настоящая система рекомендаций
-# ============================================================
 
 @dataclass(frozen=True)
 class ReaderQuery:
@@ -1204,7 +1099,6 @@ def prepare_search_catalog(printed, model):
         .str.replace(r"\s+", " ", regex=True)
     )
 
-    # Если страницы были известны, модель не должна их заменить.
     if not np.allclose(
         result.loc[known, "effective_pages"],
         result.loc[known, "pages"],
@@ -1229,8 +1123,6 @@ def select_books(search_catalog, query, margin=0):
 
     predicted = work["page_source"].eq("прогноз ML")
 
-    # Запас изучался только для бюджета 108 страниц.
-    # Не переносим его молча на произвольный запрос.
     applicable_margin = (
         float(margin)
         if np.isclose(limit, SHORT_LIMIT, rtol=0, atol=1e-8)
@@ -1252,8 +1144,6 @@ def select_books(search_catalog, query, margin=0):
         1,
     )
 
-    # Сначала записи с известным объёмом.
-    # Внутри группы — книги, наиболее близкие к доступному времени.
     work = work.sort_values(
         ["priority", "minutes", "title", "authors"],
         ascending=[True, False, True, True],
@@ -1359,12 +1249,6 @@ def run_console(search_catalog, margin):
             break
 
 
-# ============================================================
-# Задание 10. Проверки поведения системы
-# Используем маленький контролируемый каталог.
-# Он не участвует в обучении и не заменяет реальные результаты.
-# ============================================================
-
 def test_catalog():
     records = [
         {
@@ -1441,7 +1325,6 @@ def rejects_value(function):
 
 
 def run_system_tests():
-    section(10, "Функциональные тесты")
 
     fixture = test_catalog()
     query = make_query("mystery", 3, 150, 5)
@@ -1595,8 +1478,6 @@ def run_system_tests():
             actual = "условие выполнено" if passed else "условие не выполнено"
 
         except Exception as error:
-            # В тестовом стенде фиксируем исключение как провал теста.
-            # В обучении таким способом ошибки не подавляются.
             passed = False
             actual = f"{type(error).__name__}: {error}"
 
@@ -1608,11 +1489,11 @@ def run_system_tests():
             "passed": passed,
         })
 
-        status = "PASS" if passed else "FAIL"
-        print(f"{number:02d}. {status} | {kind} | {description}")
+        if not passed:
+            print(f"{number:02d}. FAIL | {kind} | {description}: {actual}")
 
     total_ok = sum(item["passed"] for item in outcomes)
-    print(f"\nУспешно: {total_ok} из {len(outcomes)}.")
+    print(f"\n10. Функциональные тесты: пройдено {total_ok} из {len(outcomes)}.")
 
     if total_ok != len(outcomes):
         failed = [item["number"] for item in outcomes if not item["passed"]]
@@ -1621,17 +1502,11 @@ def run_system_tests():
     return outcomes
 
 
-# ============================================================
-# Дополнительная проверка устойчивости: ошибки исходного веса
-# ============================================================
-
 def study_weight_noise(model, val):
     section("10Б", "Устойчивость к погрешности веса")
 
     rng = np.random.default_rng(SEED)
 
-    # Один и тот же вектор случайных отклонений на всех уровнях.
-    # Поэтому сравнивается интенсивность, а не новая реализация шума.
     direction = rng.normal(0.0, 1.0, len(val))
     levels = [0.0, 0.02, 0.05, 0.10, 0.20]
     rows = []
@@ -1658,8 +1533,6 @@ def study_weight_noise(model, val):
     table["mae_change"] = table["mae"] - table.iloc[0]["mae"]
 
     print(table.round(3).to_string(index=False))
-    print("Шум 0.10 — относительное стандартное отклонение 10%, а не 0.1 грамма.")
-
     fig, ax = plt.subplots(figsize=(8, 4))
     ax.plot(100 * table["relative_noise"], table["mae"], marker="o")
     ax.set_xlabel("Стандартное отклонение ошибки веса, %")
@@ -1669,13 +1542,7 @@ def study_weight_noise(model, val):
     save_figure(fig, "06_устойчивость_к_шуму.png")
     return table.to_dict(orient="records")
 
-
-# ============================================================
-# Задание 11. Сохранение и проверка воспроизводимости
-# ============================================================
-
 def persist_model(model, best_id, margin, train, val):
-    section(11, "Сохранение и повторная загрузка")
 
     versions = {
         "python": platform.python_version(),
@@ -1698,9 +1565,8 @@ def persist_model(model, best_id, margin, train, val):
         "versions": versions,
     }
 
+    MODEL_PATH.parent.mkdir(exist_ok=True)
     joblib.dump(bundle, MODEL_PATH, compress=3)
-
-    # Загружаем только собственный, только что записанный файл.
     restored = joblib.load(MODEL_PATH)
     sample = val.head(min(20, len(val)))
 
@@ -1721,11 +1587,7 @@ def persist_model(model, best_id, margin, train, val):
     if restored["margin"] != margin:
         raise AssertionError("Сохранённое правило отбора не совпало.")
 
-    print("Модель и предобработка сохранены вместе.")
-    print("Прогнозы до и после загрузки совпадают.")
-    print("Проверено записей:", len(sample))
-    print("SHA-256 датасета:", bundle["dataset_sha256"])
-    print("Версии:", versions)
+    print(f"\n11. Модель сохранена. После загрузки прогнозы совпали на всех {len(sample)} проверенных книгах.")
 
     metadata = {
         "versions": versions,
@@ -1737,290 +1599,62 @@ def persist_model(model, best_id, margin, train, val):
 
     return restored, metadata
 
-
-# ============================================================
-# Итоговый отчёт: численные выводы вместо заготовок
-# ============================================================
-
-def save_summary(
-    model_id,
-    audit,
-    split_info,
-    validation,
-    final,
-    usual_policy,
-    selected_policy,
-    study,
-    tests,
-    margin,
-):
-    section("Итог", "Выводы для отчёта")
-
-    passed = sum(row["passed"] for row in tests)
-
-    lines = [
-        "1. Система подбирает печатные книги для читателя с ограниченным временем.",
-        (
-            "2. В обработанной части каталога "
-            f"{audit['Печатных записей']} записей печатных изданий."
-        ),
-        (
-            "3. Для "
-            f"{audit['Вес есть, страниц нет']} записей страницы неизвестны, "
-            "но исходный вес позволяет рассчитать прогноз."
-        ),
-        (
-            "4. В обучении использовано "
-            f"{split_info['train']['rows']} записей; нормализованные "
-            "названия не пересекаются между train, validation и test."
-        ),
-        (
-            f"5. По MAE на validation выбрана конфигурация {model_id}; "
-            f"её ошибка составила {validation['mae']:.2f} страницы."
-        ),
-        (
-            f"6. На финальном тесте MAE равна {final['mae']:.2f}, "
-            f"а RMSE — {final['rmse']:.2f} страницы."
-        ),
-        (
-            "7. В пределах ошибки 25 страниц оказались "
-            f"{final['within_25']:.1%} тестовых прогнозов."
-        ),
-        (
-            f"8. При лимите {SHORT_LIMIT} страниц обычное правило "
-            f"ошибочно рекомендовало {usual_policy['fp']} слишком длинных книг."
-        ),
-        (
-            f"9. Выбранный на validation запас равен {margin} стр.; "
-            f"его тестовая стоимость ошибок — {selected_policy['cost']} "
-            f"против {usual_policy['cost']} у правила без запаса."
-        ),
-        "10. " + study["conclusion"],
-        (
-            f"11. Функциональные проверки: {passed} из {len(tests)} пройдены; "
-            "среди них есть нормальные, граничные и некорректные запросы."
-        ),
-        (
-            "12. При наличии каталожного объёма система использует его напрямую; "
-            "в прогнозе нуждаются только записи с неизвестным числом страниц."
-        ),
-        (
-            "13. Время чтения является оценкой: число слов на странице "
-            "и фактическая скорость читателя могут отличаться от принятых."
-        ),
-        (
-            "14. Метрики получены на книгах с известным весом и объёмом; "
-            "на книгах с пропущенным объёмом качество может отличаться."
-        ),
-        (
-            "15. Каталожный жанр не является гарантией правильной разметки; "
-            "предположения о жанре не выдаются за проверенные сведения."
-        ),
-    ]
-
-    for line in lines:
-        print(line)
-
-    SUMMARY_PATH.write_text(
-        "\n".join(lines) + "\n",
-        encoding="utf-8",
-    )
-
-    return lines
-
-
-# ============================================================
-# Выполнение программы сверху вниз. Блока main нет.
-# ============================================================
-
 print_passport()
 
-printed, catalog = load_catalog()
+printed, _ = load_catalog()
+audit_catalog(printed)
 
-# Критическое исправление по сравнению с ранними версиями:
-# split_books получает не полный catalog, а только пригодные строки.
-books_for_ml = printed.loc[
-    printed["pages"].notna()
-    & printed["grams"].notna()
-].copy()
-
+books_for_ml = printed.dropna(subset=["pages", "grams"]).copy()
 if books_for_ml["group"].nunique() < 10:
-    raise ValueError(
-        "Слишком мало различных названий с известными весом и объёмом "
-        "для содержательного разбиения на три выборки."
-    )
-
-audit_result = audit_catalog(printed)
+    raise ValueError("Слишком мало разных названий для разбиения выборки.")
 
 train, val, test = split_books(books_for_ml)
-split_result = audit_groups(train, val, test)
+audit_groups(train, val, test)
 
-# Функция из заданий 1–5 показывает три исходных графика.
-# Если PyCharm открыл отдельное окно, закрой его для продолжения.
 show_eda(train)
 plot_training_profile(train)
 
-# Четыре конфигурации A–D и три контролируемых сравнения.
 best_model, best_id = run_experiments(train, val)
-
-# На этом этапе test ещё не оценивался.
 val_prediction = predict_pages(best_model, val)
-val_result = regression_metrics(val["pages"], val_prediction)
+chosen_margin, policy_rows = choose_policy(val["pages"], val_prediction)
 
-study_result = study_short_books(
-    base_model=best_model,
-    train=train,
-    val=val,
+run_system_tests()
+
+restored_bundle, _ = persist_model(
+    best_model, best_id, chosen_margin, train, val
 )
-
-chosen_margin, policy_grid = choose_policy(
-    actual=val["pages"],
-    predictions=val_prediction,
-)
-
-importance_result = global_explanation(best_model, val)
-local_result = local_explanations(best_model, train, val)
-noise_result = study_weight_noise(best_model, val)
-
-test_outcomes = run_system_tests()
-
-restored_bundle, reproduction = persist_model(
-    model=best_model,
-    best_id=best_id,
-    margin=chosen_margin,
-    train=train,
-    val=val,
-)
-
-# С этого места модель и политика фиксированы.
-# В финальную оценку передаётся именно восстановленная модель:
-# та же версия затем работает в пользовательском интерфейсе.
 final_model = restored_bundle["model"]
 
 section(6, "Однократная финальная оценка на test")
-
-# Один вызов predict на финальной выборке.
-# Матрица, графики и анализ примеров используют один массив.
 test_prediction = predict_pages(final_model, test)
-final_result = regression_metrics(test["pages"], test_prediction)
-
-print_regression(final_result)
+print_regression(regression_metrics(test["pages"], test_prediction))
 
 standard_decisions = decision_metrics(
-    actual=test["pages"],
-    predicted=test_prediction,
-    limit=SHORT_LIMIT,
-    margin=0,
+    test["pages"], test_prediction, limit=SHORT_LIMIT, margin=0
 )
-
 chosen_decisions = decision_metrics(
-    actual=test["pages"],
-    predicted=test_prediction,
-    limit=SHORT_LIMIT,
-    margin=chosen_margin,
+    test["pages"], test_prediction, limit=SHORT_LIMIT, margin=chosen_margin
 )
 
 print("\nОбычное правило: прогноз не больше лимита.")
 print_decisions(standard_decisions)
 
-print("\nПравило с запасом, выбранным на validation.")
-print_decisions(chosen_decisions)
+if chosen_margin != 0:
+    print(f"\nПравило с запасом {chosen_margin} стр.")
+    print_decisions(chosen_decisions)
 
-plot_final_predictions(
-    test=test,
-    pred=test_prediction,
-    decisions=chosen_decisions,
-)
+plot_final_predictions(test, test_prediction, chosen_decisions)
+analyze_cases(test, test_prediction, train, count=5)
+global_explanation(best_model, val)
+local_explanations(best_model, train, val)
 
-case_result = analyze_cases(
-    test=test,
-    predictions=test_prediction,
-    train=train,
-    count=5,
-)
+study_weight_noise(best_model, val)
+study_short_books(best_model, train, val)
 
-search_catalog = prepare_search_catalog(
-    printed=printed,
-    model=final_model,
-)
-
-section("9А", "Демонстрационный запрос без ручного ввода")
-
-example_query = make_query(
-    genre="mystery",
-    hours=DEFAULT_HOURS,
-    speed=DEFAULT_SPEED,
-    top=DEFAULT_TOP,
-)
-
-example_rows = select_books(
-    search_catalog=search_catalog,
-    query=example_query,
-    margin=chosen_margin,
-)
-
-display_recommendations(example_rows, example_query)
-
-summary = save_summary(
-    model_id=best_id,
-    audit=audit_result,
-    split_info=split_result,
-    validation=val_result,
-    final=final_result,
-    usual_policy=standard_decisions,
-    selected_policy=chosen_decisions,
-    study=study_result,
-    tests=test_outcomes,
-    margin=chosen_margin,
-)
-
-report = {
-    "created_utc": datetime.now(timezone.utc).isoformat(),
-    "task": "Прогноз числа страниц и подбор книги по времени",
-    "dataset_file": CSV_PATH.name,
-    "seed": SEED,
-    "audit": audit_result,
-    "split": split_result,
-    "best_model": best_id,
-    "validation": val_result,
-    "final_test": final_result,
-    "decision_without_margin": standard_decisions,
-    "decision_with_margin": chosen_decisions,
-    "margin_validation_grid": policy_grid,
-    "error_cases": case_result,
-    "global_importance": importance_result,
-    "local_explanations": local_result,
-    "short_book_research": study_result,
-    "noise_research": noise_result,
-    "functional_tests": test_outcomes,
-    "reproducibility": reproduction,
-    "conclusions": summary,
-}
-
-REPORT_PATH.write_text(
-    json.dumps(
-        report,
-        ensure_ascii=False,
-        indent=2,
-        allow_nan=False,
-    ),
-    encoding="utf-8",
-)
-
-source_path = Path(__file__).resolve()
-source_lines = source_path.read_text(encoding="utf-8-sig").splitlines()
-
-print("\nРЕЗУЛЬТАТЫ СОХРАНЕНЫ")
-print("Папка:", RESULT_DIR)
-print("Модель:", MODEL_PATH.name)
-print("Численные результаты:", REPORT_PATH.name)
-print("Выводы для отчёта:", SUMMARY_PATH.name)
-print("Графики:", FIGURE_DIR)
-print(f"Физических строк в {source_path.name}: {len(source_lines)}")
-print("Исходный CSV не изменялся.")
+section(13, "Стоимость ошибочной рекомендации")
+columns = ["margin", "recommended", "fp", "fn", "tp", "cost"]
+print(pd.DataFrame(policy_rows)[columns].to_string(index=False))
 
 if RUN_INTERACTIVE:
-    run_console(
-        search_catalog=search_catalog,
-        margin=chosen_margin,
-    )
+    search_catalog = prepare_search_catalog(printed, final_model)
+    run_console(search_catalog, chosen_margin)
